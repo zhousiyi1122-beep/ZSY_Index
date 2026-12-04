@@ -146,6 +146,7 @@
   .helptext{font-size:11.5px;color:var(--ink-dim);margin-top:6px;line-height:1.4;}
   .field-error{border-color:var(--alert) !important;box-shadow:0 0 0 1px var(--alert);}
   .ocr-filled{box-shadow:0 0 0 2px var(--accent) !important;}
+  .ocr-warn{box-shadow:0 0 0 2px var(--pending) !important;}
   .items-box{border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin-bottom:14px;background:var(--surface-2);}
   .items-box summary{cursor:pointer;font-size:13.5px;font-weight:600;}
   .items-box summary .ok{color:var(--money);}
@@ -516,12 +517,16 @@ function frequencyLabel(f){
 
 // Afterpay's real schedule: 4 equal payments, 14 days apart, starting on
 // the purchase date. Any odd cent from the split lands on the last payment.
+// Four payments that add up exactly. Any odd cents go on the EARLIER payments, so the
+// FINAL one is the residual — how Afterpay does it: $107.07 = 26.77 + 26.77 + 26.77 + 26.76.
+function afterpaySplit(totalCents){
+  const base = Math.floor(totalCents / 4);
+  const remainder = totalCents - base * 4;
+  return [0, 1, 2, 3].map(i => base + (i < remainder ? 1 : 0));
+}
 function afterpayInstallments(total, startDate){
   const cents = Math.round(total*100);
-  const base = Math.floor(cents/4);
-  const remainder = cents - base*4;
-  const amounts = [base,base,base,base];
-  for(let i=0;i<remainder;i++) amounts[3-i] += 1;
+  const amounts = afterpaySplit(cents);
   return amounts.map((c,i)=>{
     const d = new Date(startDate+'T00:00:00');
     d.setDate(d.getDate() + i*14);
@@ -876,10 +881,10 @@ async function locateReceipt(worker, img){
   const xs0 = words.map(w => w.bbox.x0).sort((a,b)=>a-b), xs1 = words.map(w => w.bbox.x1).sort((a,b)=>a-b);
   const ys0 = words.map(w => w.bbox.y0).sort((a,b)=>a-b), ys1 = words.map(w => w.bbox.y1).sort((a,b)=>a-b);
   const x0 = percentile(xs0, 0.03), x1 = percentile(xs1, 0.97), y0 = percentile(ys0, 0.01), y1 = percentile(ys1, 0.99);
-  const padX = (x1 - x0) * 0.12, padY = (y1 - y0) * 0.03;
+  const padX = (x1 - x0) * 0.12, padY = Math.max((y1 - y0) * 0.03, ch * 0.04), padYBottom = Math.max((y1 - y0) * 0.03, ch * 0.12);
   return {
     x: Math.max(0, (x0 - padX) / scale), y: Math.max(0, (y0 - padY) / scale),
-    x1: Math.min(img.w, (x1 + padX) / scale), y1: Math.min(img.h, (y1 + padY) / scale)
+    x1: Math.min(img.w, (x1 + padX) / scale), y1: Math.min(img.h, (y1 + padYBottom) / scale)
   };
 }
 
@@ -1179,11 +1184,15 @@ function parseReceiptVendor(text, merchants){
   //    needs a proper word (4+ letters, or 2+ Chinese characters) so logo
   //    noise like "wy p" is rejected — better empty than rubbish.
   const junk = /^(tax\s*invoice|invoice|receipt|abn|a\.?b\.?n|welcome|thank|tel\b|phone|ph[:.\s]|www|http|store\b|shop\s*\d|date|time|customer|copy|eftpos|order|table|register|served|cashier|manager|description|qty|item|\d|\u65e5\u671f|\u5730\u5740|\u7535\u8bdd|\u96fb\u8a71|\u65f6\u95f4|\u6642\u9593|\u6536\u94f6|\u6536\u9280|\u5c0f\u7968|\u53d1\u7968|\u767c\u7968|\u6b22\u8fce|\u8c22\u8c22|\u8b1d\u8b1d|\u7a0e\u53f7|\u7a05\u865f|\u5355\u53f7|\u55ae\u865f|\u54c1\u540d|\u6570\u91cf|\u6578\u91cf|\u5355\u4ef7|\u55ae\u50f9|\u91d1\u989d|\u91d1\u984d)/i;
-  const shopWords = /supermarket|market|mart\b|store|shop\b|restaurant|cafe|caf\u00e9|bakery|pharmacy|chemist|kitchen|noodle|dumpling|bbq|sushi|grill|\u8d85\u5e02|\u8d85\u7d1a|\u8d85\u7ea7|\u5e02\u5834|\u5e02\u573a|\u9910\u5ef3|\u9910\u5385|\u98ef\u5e97|\u996d\u5e97|\u85e5\u623f|\u836f\u623f|\u70d8\u7119|\u997a\u5b50|\u9903\u5b50|\u7cb5|\u5ddd/i;
+  const shopWords = /super[a-z]{3,9}|supermarket|market|mart\b|store|shop\b|restaurant|cafe|caf\u00e9|bakery|pharmacy|chemist|kitchen|noodle|dumpling|bbq|sushi|grill|\u8d85\u5e02|\u8d85\u7d1a|\u8d85\u7ea7|\u5e02\u5834|\u5e02\u573a|\u9910\u5ef3|\u9910\u5385|\u98ef\u5e97|\u996d\u5e97|\u85e5\u623f|\u836f\u623f|\u70d8\u7119|\u997a\u5b50|\u9903\u5b50|\u7cb5|\u5ddd/i;
   const promoWords = /\u5fae\u4fe1|\u516c\u4f17\u53f7|\u516c\u773e\u865f|\u626b|\u6383|\u5173\u6ce8|\u95dc\u6ce8|wechat|www\.|http|follow us|facebook|instagram|scan/i;
   let bestLine = null;
   lines.slice(0, 14).forEach((line, idx) => {
-    const cleaned = line.replace(GENERIC_LEGAL, ' ').replace(/[^A-Za-z0-9\u3400-\u9fff\uf900-\ufaff &'\-\.()]/g,' ').replace(/\s+/g,' ').trim();
+    let cleaned = line.replace(GENERIC_LEGAL, ' ').replace(/[^A-Za-z0-9\u3400-\u9fff\uf900-\ufaff &'\-\.()]/g,' ').replace(/\s+/g,' ').trim();
+    // Smudge marks before the name ("AN TONG LI ...", "N (Bf, TONGLI ..."): drop leading 1-2 character
+    // tokens while at least two real words remain.
+    while(/^\S{1,2}\s+\S+\s+\S/.test(cleaned) && !/^\(?\d/.test(cleaned) && !/^[A-Z]{2}\s/.test(cleaned.replace(/^(AN|NN|XX|WS|SS)\s/, 'zz '))) cleaned = cleaned.replace(/^\S{1,2}\s+/, '');
+    cleaned = cleaned.replace(/\s+\S$/, '');
     const letters = (cleaned.match(/[A-Za-z]/g) || []).length + cjkCount(cleaned);
     const digits = (cleaned.match(/\d/g) || []).length;
     if(junk.test(line) || /@/.test(line) || digits > letters || /\d+\.\d{2}\s*-?\s*[A-Za-z*#&]{0,3}\s*$/.test(line)) return;
@@ -1197,6 +1206,15 @@ function parseReceiptVendor(text, merchants){
     if(score > -3 && (!bestLine || score > bestLine.score)) bestLine = { cleaned, score };
   });
   if(bestLine){
+    // Fix OCR typos in shop-type words ("SUPERMAIIKET" -> "Supermarket") when a token is within two
+    // letters of the real word and starts the same way.
+    const shopDict = ['supermarket', 'restaurant', 'bakery', 'pharmacy', 'chemist', 'kitchen', 'noodle', 'dumpling', 'butcher', 'grocery'];
+    bestLine.cleaned = bestLine.cleaned.split(' ').map(tok => {
+      const bare = tok.replace(/[^A-Za-z]/g, '').toLowerCase();
+      if(bare.length < 6) return tok;
+      const hit = shopDict.find(w => w[0] === bare[0] && Math.abs(w.length - bare.length) <= 2 && editDistance(bare, w) <= 2);
+      return hit ? tok.replace(/[A-Za-z]+/, hit.toUpperCase()) : tok;
+    }).join(' ');
     const t = bestLine.cleaned;
     return { vendor: t === t.toUpperCase() ? smartTitle(t) : t, fromMerchant: false };
   }
@@ -1215,7 +1233,9 @@ function receiptAmountCandidates(text){
     if(/\bgst\b/i.test(line) && !/\bincl\.?\b/i.test(line)) return;   // "Total includes GST $0.91" is the GST, not the total
     const isTotal = wantTotal.test(line);
     if(!isTotal && !wantPay.test(line)) return;
-    (line.match(num) || []).forEach(v => out.push({ v: parseFloat(v.replace(/,/g,'')), isTotal }));
+    let found = line.match(num) || [];
+    if(!found.length){ const sp = line.match(/[$S]\s*(\d{1,4})[ ,](\d{2})\b/); if(sp) found = [sp[1] + '.' + sp[2]]; }   // "$19 21": the dot was lost
+    found.forEach(v => out.push({ v: parseFloat(v.replace(/,/g,'')), isTotal }));
   });
   return out;
 }
@@ -1268,9 +1288,17 @@ function analyseReceipt(text, merchants, today){
       items = parseReceiptItems(text, amount.amount);
     }
   } else {
-    const all = (text.match(/\d{1,3}(?:,\d{3})+\.\d{2}|\d+\.\d{2}/g) || []).map(v => parseFloat(v.replace(/,/g,'')));
-    if(all.length) amount = { amount: Math.max(...all), fromTotalLine: false };
-    items = parseReceiptItems(text, amount ? amount.amount : null);
+    items = parseReceiptItems(text, null);
+    if(items.items.length >= 2 && items.sum > 0){
+      amount = { amount: items.sum, fromTotalLine: false, fromItems: true };      // no total printed/readable: what the items come to
+    } else {
+      // Otherwise the largest figure — ignoring lines that carry counts, phone numbers, etc.
+      const notMoney = /item\s*count|items?\b.*\bcount|abn|tel\b|fax|phone|receipt|register|cashier|reg\.|no[:.]|gst|tax|change|balance/i;
+      const all = [];
+      text.split('\n').forEach(l => { if(!notMoney.test(l)) (l.match(/\d{1,3}(?:,\d{3})+\.\d{2}|\d+\.\d{2}/g) || []).forEach(v => all.push(parseFloat(v.replace(/,/g,'')))); });
+      if(all.length) amount = { amount: Math.max(...all), fromTotalLine: false };
+      items = parseReceiptItems(text, amount ? amount.amount : null);
+    }
   }
   // The printed total is read independently of the item prices, so when it's
   // trustworthy (repeated on several lines, or on a TOTAL line) and the items
@@ -1333,7 +1361,7 @@ function smartTitle(s){
 function parseReceiptItems(text, total){
   // Price at the end of a line. Handles "$-1.60", "-$1.60", "1.60-", a "$"
   // the OCR read as "S", and trailing tax flags like "*".
-  const priceRe = /^(.*?)\s+[\u201c\u201d"'\u2018\u2019`~=:;|]{0,2}\s*(-?)\s*[$S]?\s*(-?)(\d{1,3}(?:,\d{3})*\.\d{2}|\d+\.\d{2})(-?)\s*[A-Za-z*#&]{0,3}\s*$/;   // a stray speck before the price is ignored
+  const priceRe = /^(.*?)\s+[\u201c\u201d"'\u2018\u2019`~=:;|]{0,2}\s*(-?)\s*[$S]?\s*(-?)(\d{1,3}(?:,\d{3})*\.\d{2}|\d+\.\d{2})(-?)(?:\s*(?!(?:per|kg|ea|ml|lb)\b)[^\s\d.,$/-]{1,3})?(?:\s+(?!(?:per|kg|ea|ml|lb)\b)[^\s\d.,$/-]{1,3})?(?:\s+\d)?\s*$/;   // stray specks before OR after the price are ignored — but not unit markers ("$7.99/kg", "per kg")
   // Costco-style: product name on one line, then "CODE 3x unit line" below it.
   // Tolerates the OCR's stray marks: a misread quantity ("Nx", "Fx", "Ix" for 1x), a leading ":", and up to three short junk tokens after the price ("-8&", "|", "ye", "3").
   const codeRe = /(?:^|[\s:|])(\d{4,8})\s+(\d+|[A-Za-z|])\s*[xX]\s+(\d+\.\d{2})\s+(\d+\.\d{2})(-?)(?:\s*\S{1,3}){0,3}\s*$/;
@@ -1361,10 +1389,14 @@ function parseReceiptItems(text, total){
   let descFor = null, descBuf = [];
   const flushDesc = () => {
     if(descFor !== null && descBuf.length && items[descFor]){
-      const en = descBuf.join(' ').replace(/\s+/g, ' ').trim();
+      // Drop smudge tokens that leak in from wrapped lines: punctuation-only, doubled letters ("NN"), a trailing lone digit.
+      const en = descBuf.join(' ').split(' ').filter(t => t && !/^[\/,;:|\\_=~>-]+$/.test(t) && !/^([A-Za-z])\1$/.test(t)).join(' ').replace(/(?:\s+\d)+$/, '').replace(/\s+/g, ' ').trim();
       const cn = items[descFor].n;
       const garbled = /[A-Za-z]{4,}/.test(cn.replace(/\b(kg|g|ml|pk|pcs|each)\b/gi, ''));   // Latin noise among the Chinese
-      if(en.length >= 8) items[descFor].n = garbled ? en : en + ' (' + cn.replace(/\s*\/\s*kg\b/i, '').trim() + ')';
+      const cjkPart = (cn.match(/[\u3400-\u9fff\uf900-\ufaff]+/g) || []).join(' ');
+      // Keep the Chinese only if there's enough of it to be believable (more when the line also has Latin noise).
+      const keepCn = cjkCount(cjkPart) >= (garbled ? 5 : 2);
+      if(en.length >= 8) items[descFor].n = keepCn ? en + ' (' + cjkPart + ')' : en;
     }
     descFor = null; descBuf = [];
   };
@@ -1414,8 +1446,13 @@ function parseReceiptItems(text, total){
       const qm = line.match(/^(\d+)\s*[@xX\u00a9]\s*[$S]?\s*(\d+\.\d{2})\s*(?:each|ea)?\s*$/i);
       if(qm && items.length){ items[items.length-1].q = parseInt(qm[1], 10); pending = null; continue; }
       if(descFor !== null){
-        if(/^[A-Za-z][A-Za-z0-9 .,'&\/()%\-]{4,}$/.test(line) && !/@/.test(line) && (line.match(/[A-Za-z]/g) || []).length >= 5 && !skip.test(line)){ descBuf.push(line); pending = null; continue; }
-        if(/^\d?\s*\d+\s?(?:g|kg|ml|l)$/i.test(line)){ descBuf.push(line.replace(/^\d\s+/, '')); continue; }      // wrapped size ("360g")
+        // Ignore smudge marks at either end of the line ("> XL. FRZ Spring Bamboo Shoot 400g >"),
+        // and a stray lone digit before a wrapped word ("2 ack Beans 184g").
+        const dl = line.replace(/^[^A-Za-z0-9]+/, '').replace(/[^A-Za-z0-9)%.]+$/, '').replace(/^\d\s+(?=[A-Za-z])/, '');
+        if(dl && !cjkCount(dl) && !/@/.test(dl) && (dl.match(/[A-Za-z]/g) || []).length >= 3 && !skip.test(dl) && /^[A-Za-z0-9][A-Za-z0-9 .,'&\/()%\-]*$/.test(dl)){
+          descBuf.push(dl); pending = null; continue;
+        }
+        if(/^\d?\s*\d+\s?(?:g|kg|ml|l)$/i.test(dl)){ descBuf.push(dl.replace(/^\d\s+/, '')); continue; }      // wrapped size ("360g")
         flushDesc();
       }
       // A product name followed by a mangled price ("COLES SKIM MILK 1LITRE 108943)"):
@@ -2173,6 +2210,12 @@ function viewEditTxn(id){
   const methods = allPaymentMethodOptions();
   const groupTxns = findAfterpayGroupTransactions(t);
   const groupUpcoming = groupTxns.filter(x=>x.category===AFTERPAY_INSTALLMENT_CATEGORY && x.date >= todayStr() && !x.reconciled);
+  // A purchase logged under the old rule has its odd cents on the FIRST payment
+  // (26.76, 26.77, 26.77, 26.77); Afterpay puts them on the early ones so the LAST is the residual.
+  const groupInstallments = groupTxns.filter(x=>x.category===AFTERPAY_INSTALLMENT_CATEGORY).sort((a,b)=>a.date.localeCompare(b.date));
+  const splitTarget = groupInstallments.length === 4 ? afterpaySplit(Math.round(groupInstallments.reduce((s,x)=>s+x.amount,0)*100)) : null;
+  const splitDiffers = !!splitTarget && splitTarget.some((cents,i)=> cents !== Math.round(groupInstallments[i].amount*100));
+  const splitBlocked = splitDiffers && groupInstallments.some(x=>x.reconciled);
   const afterpayGroupBlock = groupTxns.length ? `
     <div class="card">
       <div class="card-title">Part of an Afterpay purchase</div>
@@ -2182,6 +2225,10 @@ function viewEditTxn(id){
         <input type="date" id="reschedule-date" value="${groupUpcoming[0].date}">
         <div class="helptext">Shifts the ${groupUpcoming.length} installment${groupUpcoming.length===1?'':'s'} that haven't been reconciled yet (including today's, if not yet confirmed), 14 days apart from this date. Already-reconciled ones are left alone.</div>
         <button type="button" class="btn secondary" id="reschedule-afterpay-btn" style="margin-top:10px;">Reschedule</button>
+      ` : ''}
+      ${splitDiffers ? `
+        <div class="helptext" style="margin-top:14px;">Installments are ${groupInstallments.map(x=>fmtMoney(x.amount)).join(' + ')}. Afterpay puts any odd cents on the early payments, so the <b>last</b> one is the residual: ${splitTarget.map(x=>fmtMoney(x/100)).join(' + ')}.${splitBlocked ? ' Some are already reconciled, so edit those amounts by hand.' : ''}</div>
+        ${splitBlocked ? '' : '<button type="button" class="btn secondary" id="resplit-afterpay-btn" style="margin-top:10px;">Fix rounding (last payment is the residual)</button>'}
       ` : ''}
       <button type="button" class="btn danger" id="delete-afterpay-group-btn" style="margin-top:14px;">Delete entire purchase (${groupTxns.length} transactions)</button>
     </div>` : '';
@@ -3058,6 +3105,15 @@ function attachHandlers(){
         if(parsed.vendor){ fill('f-vendor', parsed.vendor.vendor); got.push('vendor'); } else missing.push('vendor');
         if(parsed.date){ fill('f-date', parsed.date); got.push('date'); } else missing.push('date');
         if(parsed.amount){ fill('f-amount', parsed.amount.amount.toFixed(2)); got.push('amount'); } else missing.push('amount');
+        // Amber outline on anything that deserves a second look (cleared when you edit it).
+        const warn = (id, on) => {
+          const el = document.getElementById(id); if(!el) return;
+          el.classList.toggle('ocr-warn', !!on);
+          if(on) el.addEventListener('input', ()=> el.classList.remove('ocr-warn'), { once: true });
+        };
+        warn('f-vendor', !parsed.vendor);
+        warn('f-date', !parsed.date);
+        warn('f-amount', !parsed.amount || !parsed.amount.fromTotalLine || (itemResult.items.length > 0 && !itemResult.matches));
         // Same as picking the vendor by hand: use its usual payment method and category.
         let usedDefaults = null;
         if(parsed.vendor){
@@ -3081,6 +3137,7 @@ function attachHandlers(){
           if(gaps) msg += ' Couldn\u2019t find where ' + (gaps === 1 ? 'one section overlaps' : gaps + ' sections overlap') + ' the one before it, so lines in between may be missing \u2014 re-scan with more overlap if the items don\u2019t add up.';
           if(missing.length) msg += ' Couldn\u2019t find the ' + missing.join(' or ') + '.';
           if(parsed.amount && parsed.amount.corrected) msg += ' The total read as $' + parsed.amount.corrected.from.toFixed(2) + ', but the items add up to $' + parsed.amount.corrected.to.toFixed(2) + ' \u2014 a misread digit \u2014 so I used that.';
+          else if(parsed.amount && parsed.amount.fromItems) msg += ' No total line could be read, so the amount is what the items add up to \u2014 please check it against the receipt.';
           else if(parsed.amount && !parsed.amount.fromTotalLine) msg += ' No TOTAL line yet, so the amount is just the largest figure so far \u2014 if the receipt continues, tap Next section.';
           if(itemResult.priceFix) msg += ' Corrected a likely misread price: \u201c' + itemResult.priceFix.n + '\u201d $' + Math.abs(itemResult.priceFix.from).toFixed(2) + ' \u2192 $' + Math.abs(itemResult.priceFix.to).toFixed(2) + ' so the items add up \u2014 please check it.';
           if(itemResult.inferred) msg += ' The price of \u201c' + itemResult.inferred.n + '\u201d was unreadable, so I worked it out from the total ($' + itemResult.inferred.p.toFixed(2) + ') \u2014 please check it.';
@@ -4185,6 +4242,28 @@ function attachEditHandlers(id){
       setSync('bad');
       showToast('Could not delete the whole purchase \u2014 some transactions may remain', true);
       btn.disabled = false; btn.textContent = `Delete entire purchase (${group.length} transactions)`;
+    }
+  });
+  document.getElementById('resplit-afterpay-btn')?.addEventListener('click', async function(){
+    const t = state.transactions.find(x=>String(x.id)===String(id));
+    if(!t) return;
+    const inst = findAfterpayGroupTransactions(t).filter(x=>x.category===AFTERPAY_INSTALLMENT_CATEGORY).sort((a,b)=>a.date.localeCompare(b.date));
+    if(inst.length !== 4 || inst.some(x=>x.reconciled)){ showToast('Can\u2019t re-split \u2014 edit the amounts by hand', true); return; }
+    const target = afterpaySplit(Math.round(inst.reduce((s,x)=>s+x.amount,0)*100));
+    const btn = this;
+    btn.disabled = true; const origText = btn.textContent; btn.textContent = 'Fixing\u2026';
+    try{
+      for(let i = 0; i < 4; i++){
+        if(Math.round(inst[i].amount*100) === target[i]) continue;
+        const updated = { ...inst[i], amount: target[i] / 100 };
+        await apiPost('updateTransaction', { data: updated });
+        mergeUpdateTransaction(updated);
+      }
+      showToast('Installments fixed');
+      setView(editReturnView);
+    }catch(err){
+      setSync('bad'); showToast('Could not fix all installments \u2014 check the log', true);
+      btn.disabled = false; btn.textContent = origText;
     }
   });
   document.getElementById('reschedule-afterpay-btn')?.addEventListener('click', async ()=>{
