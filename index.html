@@ -147,6 +147,8 @@
   .field-error{border-color:var(--alert) !important;box-shadow:0 0 0 1px var(--alert);}
   .ocr-filled{box-shadow:0 0 0 2px var(--accent) !important;}
   .ocr-warn{box-shadow:0 0 0 2px var(--pending) !important;}
+  .receipt-link{text-decoration:none;color:var(--ink);}
+  .recon-row .receipt-link{flex:0 0 auto;}
   .items-box{border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin-bottom:14px;background:var(--surface-2);}
   .items-box summary{cursor:pointer;font-size:13.5px;font-weight:600;}
   .items-box summary .ok{color:var(--money);}
@@ -317,7 +319,10 @@ const ITEMS_EDITORS = {};
 let ocrLang = 'eng';          // 'eng' or 'eng+chi_sim'
 try{ const saved = localStorage.getItem('ledger_ocr_lang'); if(['eng+chi_sim','eng+chi_tra','eng+chi_sim+chi_tra'].includes(saved)) ocrLang = saved; }catch(e){}
 let ocrWorkerLang = null;
-let scanSession = { count: 0, text: '' };
+// Photos kept for Google Drive (one compressed image per section scanned).
+let saveReceiptPhotos = true;
+try{ if(localStorage.getItem('ledger_save_receipts') === '0') saveReceiptPhotos = false; }catch(e){}
+let scanSession = { count: 0, text: '', archive: [] };
 let scanAppend = false;
 let editingScheduleId = null;
 let logFilterMethod = '';
@@ -517,12 +522,16 @@ function frequencyLabel(f){
 
 // Afterpay's real schedule: 4 equal payments, 14 days apart, starting on
 // the purchase date. Any odd cent from the split lands on the last payment.
-// Four payments that add up exactly. Any odd cents go on the EARLIER payments, so the
-// FINAL one is the residual — how Afterpay does it: $107.07 = 26.77 + 26.77 + 26.77 + 26.76.
+// How Afterpay splits a total: the first three payments are total/4 rounded to the nearest cent
+// (halves round up), and the FINAL payment is whatever remains so it adds up exactly.
+//   $107.07 -> 26.77, 26.77, 26.77, 26.76      $76.94 -> 19.24, 19.24, 19.24, 19.22
 function afterpaySplit(totalCents){
-  const base = Math.floor(totalCents / 4);
-  const remainder = totalCents - base * 4;
-  return [0, 1, 2, 3].map(i => base + (i < remainder ? 1 : 0));
+  const each = Math.floor((totalCents + 2) / 4);          // nearest cent, .5 rounds up
+  const last = totalCents - each * 3;
+  if(last >= 0) return [each, each, each, last];
+  // Only happens for absurdly small totals (a couple of cents): never produce a negative payment.
+  const base = Math.floor(totalCents / 4), extra = totalCents - base * 4;
+  return [0, 1, 2, 3].map(i => base + (i < extra ? 1 : 0));
 }
 function afterpayInstallments(total, startDate){
   const cents = Math.round(total*100);
@@ -911,6 +920,51 @@ async function prepareReceiptCanvas(img, worker, setStatus){
   return { canvas: cv, cropped: !!box };
 }
 
+// ---- Receipt photos for Google Drive ----
+// The same cleaned-up, cropped, greyscale image the reader saw, shrunk to about 1000px wide and
+// saved as WebP (~100-200 KB; JPEG on browsers without WebP). It's only for looking at later —
+// the text was already read from the full-quality photo before this runs.
+async function makeArchiveBlob(src){
+  const k = Math.min(1, 1000 / src.width, 6000 / src.height);       // 1000px wide, but never absurdly tall
+  const w = Math.max(1, Math.round(src.width * k)), h = Math.max(1, Math.round(src.height * k));
+  const cv = document.createElement('canvas'); cv.width = w; cv.height = h;
+  cv.getContext('2d').drawImage(src, 0, 0, w, h);
+  const toBlob = (type, q) => new Promise(res => cv.toBlob(res, type, q));
+  let blob = await toBlob('image/webp', 0.55);
+  if(!blob || blob.type !== 'image/webp') blob = await toBlob('image/jpeg', 0.65);   // browser can't write WebP
+  return blob;
+}
+function blobToBase64(blob){
+  return new Promise((resolve, reject)=>{
+    const r = new FileReader();
+    r.onload = ()=> resolve(String(r.result).split(',')[1] || '');
+    r.onerror = ()=> reject(r.error || new Error('read failed'));
+    r.readAsDataURL(blob);
+  });
+}
+// Uploads the photos and returns { url: 'link1 link2', failed }. Never throws: a problem with the
+// photo must not stop the transaction itself from being saved.
+async function uploadReceiptImages(blobs, date, vendor){
+  try{
+    const images = [];
+    for(const b of blobs) images.push({ mime: b.type || 'image/jpeg', data: await blobToBase64(b) });
+    const out = await apiPost('saveReceipt', { data: { date, vendor, images } });
+    if(out && Array.isArray(out.urls) && out.urls.length) return { url: out.urls.join(' '), failed: false };
+    throw new Error(out && out.error ? out.error : 'No link returned');
+  }catch(err){
+    console.warn('Receipt upload failed', err);
+    return { url: '', failed: true };
+  }
+}
+function receiptUrlsOf(t){
+  return String((t && t.receiptUrl) || '').split(/\s+/).filter(u => /^https:\/\/(drive|docs)\.google\.com\//.test(u));
+}
+// Small paperclip link(s) for a transaction; tapping one opens the photo without opening the row.
+function receiptLinksHtml(t){
+  const urls = receiptUrlsOf(t);
+  return urls.map((u, i) => `<a class="tag receipt-link" href="${escapeHtml(u)}" target="_blank" rel="noopener" onclick="event.stopPropagation()" title="Open receipt photo">&#128206;${urls.length > 1 ? (i + 1) : ''}</a>`).join('');
+}
+
 // One OCR engine instance is kept for a minute or so after use, so scanning
 // several sections doesn't reload the language data each time.
 let ocrWorker = null, ocrWorkerPromise = null, ocrIdleTimer = null, ocrLogger = null;
@@ -952,7 +1006,9 @@ async function ocrReceiptFile(file, label, setStatus){
     // A cropped receipt is one block of text; an uncropped photo needs layout analysis.
     await worker.setParameters({ tessedit_pageseg_mode: prepared.cropped ? '6' : '3' });
     const { data } = await worker.recognize(prepared.canvas);
-    return { text: normaliseOcrText(data.text || ''), cropped: prepared.cropped };
+    let archive = null;
+    if(saveReceiptPhotos){ try{ archive = await makeArchiveBlob(prepared.canvas); }catch(e){ console.warn('Could not prepare receipt photo', e); } }
+    return { text: normaliseOcrText(data.text || ''), cropped: prepared.cropped, archive };
   } finally {
     ocrLogger = null;
     if(img.close) img.close();
@@ -2017,7 +2073,7 @@ function viewDashboard(){
 /* ============ Add Transaction ============ */
 function viewAdd(){
   addItemsRef.list = [];   // a fresh form starts with no scanned items
-  scanSession = { count: 0, text: '' };
+  scanSession = { count: 0, text: '', archive: [] };
   scanAppend = false;
   const cats = manualCategoryOptions();
   const methods = allPaymentMethodOptions();
@@ -2053,6 +2109,14 @@ function viewAdd(){
             <div class="pill${ocrLang==='eng+chi_sim+chi_tra'?' active':''}" data-value="eng+chi_sim+chi_tra">+ &#31616;&#20307; &amp; &#32321;&#39636;</div>
           </div>
           <div class="helptext" id="ocr-lang-note" style="margin-top:4px;display:${ocrLang==='eng'?'none':'block'};">Chinese modes download about 2 MB per script the first time and read a little slower. \u7b80\u4f53 = Simplified, \u7e41\u9ad4 = Traditional (Hong Kong / Taiwan style); pick both if you're not sure. English-only receipts read best (and fastest) in English mode.</div>
+        </div>
+        <div style="margin-top:12px;">
+          <div class="helptext" style="margin-bottom:4px;">Save the receipt photo to Google Drive</div>
+          <div class="pill-group" id="ocr-save-group">
+            <div class="pill${saveReceiptPhotos?' active':''}" data-value="1">On</div>
+            <div class="pill${saveReceiptPhotos?'':' active'}" data-value="0">Off</div>
+          </div>
+          <div class="helptext" style="margin-top:4px;">Kept in Ledger Receipts / year, in your own Drive. Uploaded when you tap Save.</div>
         </div>
         <div id="ocr-status" class="helptext" style="margin-top:8px;"></div>
       </div>
@@ -2183,7 +2247,7 @@ function viewLog(){
       <div class="txn-item" data-id="${t.id}">
         <div class="txn-left">
           <div class="vendor">${escapeHtml(t.vendor)}</div>
-          <div class="meta"><span class="tag">${escapeHtml(t.paymentMethod)}</span><span class="tag">${escapeHtml(t.category)}</span>${afterpayTag(t)}${scheduledTag(t.notes)}${giftCardTag(t)}${incomeTag(t)}${t.items && t.items.length ? `<span class="tag">&#129534; ${t.items.length} item${t.items.length===1?'':'s'}</span>` : ''}</div>
+          <div class="meta"><span class="tag">${escapeHtml(t.paymentMethod)}</span><span class="tag">${escapeHtml(t.category)}</span>${afterpayTag(t)}${scheduledTag(t.notes)}${giftCardTag(t)}${incomeTag(t)}${t.items && t.items.length ? `<span class="tag">&#129534; ${t.items.length} item${t.items.length===1?'':'s'}</span>` : ''}${receiptLinksHtml(t)}</div>
         </div>
         <div class="txn-right">
           <div class="amt">${txnAmountHtml(t)}</div>
@@ -2210,8 +2274,8 @@ function viewEditTxn(id){
   const methods = allPaymentMethodOptions();
   const groupTxns = findAfterpayGroupTransactions(t);
   const groupUpcoming = groupTxns.filter(x=>x.category===AFTERPAY_INSTALLMENT_CATEGORY && x.date >= todayStr() && !x.reconciled);
-  // A purchase logged under the old rule has its odd cents on the FIRST payment
-  // (26.76, 26.77, 26.77, 26.77); Afterpay puts them on the early ones so the LAST is the residual.
+  // A purchase logged under an older splitting rule may not match how Afterpay actually splits it
+  // (three equal rounded payments, then the remainder) — offer to correct it.
   const groupInstallments = groupTxns.filter(x=>x.category===AFTERPAY_INSTALLMENT_CATEGORY).sort((a,b)=>a.date.localeCompare(b.date));
   const splitTarget = groupInstallments.length === 4 ? afterpaySplit(Math.round(groupInstallments.reduce((s,x)=>s+x.amount,0)*100)) : null;
   const splitDiffers = !!splitTarget && splitTarget.some((cents,i)=> cents !== Math.round(groupInstallments[i].amount*100));
@@ -2227,7 +2291,7 @@ function viewEditTxn(id){
         <button type="button" class="btn secondary" id="reschedule-afterpay-btn" style="margin-top:10px;">Reschedule</button>
       ` : ''}
       ${splitDiffers ? `
-        <div class="helptext" style="margin-top:14px;">Installments are ${groupInstallments.map(x=>fmtMoney(x.amount)).join(' + ')}. Afterpay puts any odd cents on the early payments, so the <b>last</b> one is the residual: ${splitTarget.map(x=>fmtMoney(x/100)).join(' + ')}.${splitBlocked ? ' Some are already reconciled, so edit those amounts by hand.' : ''}</div>
+        <div class="helptext" style="margin-top:14px;">Installments are ${groupInstallments.map(x=>fmtMoney(x.amount)).join(' + ')}. Afterpay charges the same rounded amount on the first three payments and the <b>last</b> is the remainder: ${splitTarget.map(x=>fmtMoney(x/100)).join(' + ')}.${splitBlocked ? ' Some are already reconciled, so edit those amounts by hand.' : ''}</div>
         ${splitBlocked ? '' : '<button type="button" class="btn secondary" id="resplit-afterpay-btn" style="margin-top:10px;">Fix rounding (last payment is the residual)</button>'}
       ` : ''}
       <button type="button" class="btn danger" id="delete-afterpay-group-btn" style="margin-top:14px;">Delete entire purchase (${groupTxns.length} transactions)</button>
@@ -2270,6 +2334,11 @@ function viewEditTxn(id){
         </div>
 
         ${SYSTEM_CATEGORIES.includes(t.category) ? '' : itemsEditorHtml('ei', false)}
+
+        ${receiptUrlsOf(t).length ? `<div class="items-box" style="padding:10px 12px;">
+          <div style="font-size:13.5px;font-weight:600;margin-bottom:6px;">&#128206; Receipt photo${receiptUrlsOf(t).length > 1 ? 's' : ''}</div>
+          ${receiptUrlsOf(t).map((u, i) => `<a href="${escapeHtml(u)}" target="_blank" rel="noopener" style="display:block;padding:6px 0;color:var(--accent);font-size:14px;">Open in Google Drive${receiptUrlsOf(t).length > 1 ? ' (part ' + (i + 1) + ')' : ''}</a>`).join('')}
+        </div>` : ''}
 
         <label for="ef-notes">Notes</label>
         <textarea id="ef-notes" rows="2">${escapeHtml(t.notes||'')}</textarea>
@@ -2366,6 +2435,7 @@ function viewReconcile(){
             <div class="recon-row">
               <input type="checkbox" class="recon-check" data-id="${t.id}" ${t.reconciled?'checked':''}>
               <div class="rv">${escapeHtml(t.vendor)} \u00b7 ${fmtDate(t.date)}</div>
+              ${receiptLinksHtml(t)}
               <div class="ra mono">${fmtMoney(t.amount)}</div>
               <button type="button" class="x-btn recon-edit-btn" data-id="${t.id}" style="color:var(--ink-dim);font-size:15px;padding:2px 6px;">&#9998;</button>
             </div>
@@ -3033,12 +3103,21 @@ function attachHandlers(){
         if(note) note.style.display = ocrLang === 'eng' ? 'none' : 'block';
       });
     });
+    document.querySelectorAll('#ocr-save-group .pill').forEach(p=>{
+      p.addEventListener('click', ()=>{
+        document.querySelectorAll('#ocr-save-group .pill').forEach(x=>x.classList.remove('active'));
+        p.classList.add('active');
+        saveReceiptPhotos = p.dataset.value === '1';
+        try{ localStorage.setItem('ledger_save_receipts', saveReceiptPhotos ? '1' : '0'); }catch(e){}
+        if(!saveReceiptPhotos) scanSession.archive = [];
+      });
+    });
     document.getElementById('ocr-btn')?.addEventListener('click', ()=>{ scanAppend = false; });
     document.getElementById('ocr-upload')?.addEventListener('click', ()=>{ scanAppend = false; });
     document.getElementById('ocr-next')?.addEventListener('click', ()=>{ scanAppend = true; });
     document.getElementById('ocr-upload-next')?.addEventListener('click', ()=>{ scanAppend = true; });
     document.getElementById('ocr-done')?.addEventListener('click', ()=>{
-      scanSession = { count: 0, text: '' };
+      scanSession = { count: 0, text: '', archive: [] };
       scanAppend = false;
       document.getElementById('ocr-more').style.display = 'none';
       document.getElementById('ocr-hint').style.display = '';
@@ -3063,6 +3142,8 @@ function attachHandlers(){
           const sectionNo = append ? scanSession.count + 1 : 1;
           const label = files.length > 1 ? 'photo ' + (i + 1) + ' of ' + files.length : (sectionNo > 1 ? 'section ' + sectionNo : 'receipt');
           const res = await ocrReceiptFile(files[i], label, setStatus);
+          if(!append) scanSession.archive = [];                       // a fresh scan starts a fresh set of photos
+          if(res.archive) scanSession.archive.push(res.archive);
           // Join this section onto what's been read so far, then read the whole
           // thing as one receipt (vendor/date from the top, total from the end).
           let fullText = res.text;
@@ -3333,6 +3414,15 @@ function attachHandlers(){
       const btn = document.getElementById('add-submit-btn');
       btn.disabled = true; btn.textContent = 'Saving…';
       try{
+        // Receipt photo first (so its link is saved with the transaction). If it fails the
+        // transaction is still saved — just without the link.
+        let receiptUrl = '', receiptFailed = false;
+        if(saveReceiptPhotos && scanSession.archive && scanSession.archive.length){
+          btn.textContent = 'Saving receipt…';
+          const up = await uploadReceiptImages(scanSession.archive, date, vendor);
+          receiptUrl = up.url; receiptFailed = up.failed;
+          btn.textContent = 'Saving…';
+        }
         if(method === 'Afterpay'){
           const cardSelect = document.getElementById('f-afterpay-card');
           const cardName = cardSelect ? cardSelect.value : null;
@@ -3352,7 +3442,7 @@ function attachHandlers(){
           // still owing" on the dashboard tracks them shrinking as each one
           // posts.
           const upfront = {
-            items: cleanItems(addItemsRef.list),
+            items: cleanItems(addItemsRef.list), receiptUrl,
             date, vendor, amount, paymentMethod: 'Afterpay', category,
             notes: (notes ? notes + ' \u00b7 ' : '') + `Afterpay purchase \u2014 4 installments of ${fmtMoney(amount/4)} charging to ${cardName} [apg:${groupId}]`,
             reconciled: false
@@ -3369,13 +3459,13 @@ function attachHandlers(){
           const data = await apiPost('addTransactions', { data: [upfront, ...installments] });
           mergeAddTransactions([upfront, ...installments], data.ids);
           await upsertMerchantFromEntry(vendor, category, 'Afterpay');
-          showToast('Logged in full \u2014 4 installments will charge your card over 6 weeks');
+          showToast(receiptFailed ? 'Logged \u2014 but the receipt photo could not be saved to Drive' : 'Logged in full \u2014 4 installments will charge your card over 6 weeks', receiptFailed);
         } else {
-          const newTxn = { date, vendor, amount, paymentMethod: method, category, notes, reconciled:false, items: cleanItems(addItemsRef.list) };
+          const newTxn = { date, vendor, amount, paymentMethod: method, category, notes, reconciled:false, items: cleanItems(addItemsRef.list), receiptUrl };
           const data = await apiPost('addTransaction', { data: newTxn });
           mergeAddTransaction(newTxn, data.id);
           await upsertMerchantFromEntry(vendor, category, method);
-          showToast('Transaction saved');
+          showToast(receiptFailed ? 'Saved \u2014 but the receipt photo could not be saved to Drive' : 'Transaction saved', receiptFailed);
         }
         setView('log');
       }catch(err){
@@ -4199,7 +4289,8 @@ function attachEditHandlers(id){
       reconciled: t.reconciled,
       // Keep whatever items the transaction had unless the items editor is
       // on screen (it isn't for transfers/system entries).
-      items: document.getElementById('ei-details') ? cleanItems(editItemsRef.list) : (t.items || [])
+      items: document.getElementById('ei-details') ? cleanItems(editItemsRef.list) : (t.items || []),
+      receiptUrl: t.receiptUrl || ''          // keep the receipt photo link
     };
     const saveBtn = document.getElementById('save-edit-btn');
     if(saveBtn){ saveBtn.disabled = true; saveBtn.textContent = 'Saving…'; }
