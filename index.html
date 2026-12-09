@@ -320,6 +320,9 @@ let ocrLang = 'eng';          // 'eng' or 'eng+chi_sim'
 try{ const saved = localStorage.getItem('ledger_ocr_lang'); if(['eng+chi_sim','eng+chi_tra','eng+chi_sim+chi_tra'].includes(saved)) ocrLang = saved; }catch(e){}
 let ocrWorkerLang = null;
 // Photos kept for Google Drive (one compressed image per section scanned).
+// The Google account receipt links should open in (so Google doesn't ask which one every time).
+let receiptAccount = '';
+try{ receiptAccount = (localStorage.getItem('ledger_google_account') || '').trim(); }catch(e){}
 let saveReceiptPhotos = true;
 try{ if(localStorage.getItem('ledger_save_receipts') === '0') saveReceiptPhotos = false; }catch(e){}
 let scanSession = { count: 0, text: '', archive: [] };
@@ -949,7 +952,14 @@ async function uploadReceiptImages(blobs, date, vendor){
     const images = [];
     for(const b of blobs) images.push({ mime: b.type || 'image/jpeg', data: await blobToBase64(b) });
     const out = await apiPost('saveReceipt', { data: { date, vendor, images } });
-    if(out && Array.isArray(out.urls) && out.urls.length) return { url: out.urls.join(' '), failed: false };
+    if(out && Array.isArray(out.urls) && out.urls.length){
+      // The script tells us which account owns the files; use it as the default unless one is already set.
+      if(!receiptAccount && out.account && /^[^\s@]+@[^\s@]+$/.test(out.account)){
+        receiptAccount = out.account;
+        try{ localStorage.setItem('ledger_google_account', receiptAccount); }catch(e){}
+      }
+      return { url: out.urls.join(' '), failed: false };
+    }
     throw new Error(out && out.error ? out.error : 'No link returned');
   }catch(err){
     console.warn('Receipt upload failed', err);
@@ -959,10 +969,15 @@ async function uploadReceiptImages(blobs, date, vendor){
 function receiptUrlsOf(t){
   return String((t && t.receiptUrl) || '').split(/\s+/).filter(u => /^https:\/\/(drive|docs)\.google\.com\//.test(u));
 }
+// Adds the account hint so the link opens in YOUR account straight away, with no account chooser.
+function driveLinkFor(u){
+  if(!receiptAccount || !/^[^\s@]+@[^\s@]+$/.test(receiptAccount)) return u;
+  return u + (u.includes('?') ? '&' : '?') + 'authuser=' + encodeURIComponent(receiptAccount);
+}
 // Small paperclip link(s) for a transaction; tapping one opens the photo without opening the row.
 function receiptLinksHtml(t){
   const urls = receiptUrlsOf(t);
-  return urls.map((u, i) => `<a class="tag receipt-link" href="${escapeHtml(u)}" target="_blank" rel="noopener" onclick="event.stopPropagation()" title="Open receipt photo">&#128206;${urls.length > 1 ? (i + 1) : ''}</a>`).join('');
+  return urls.map((u, i) => `<a class="tag receipt-link" href="${escapeHtml(driveLinkFor(u))}" target="_blank" rel="noopener" onclick="event.stopPropagation()" title="Open receipt photo">&#128206;${urls.length > 1 ? (i + 1) : ''}</a>`).join('');
 }
 
 // One OCR engine instance is kept for a minute or so after use, so scanning
@@ -2117,6 +2132,8 @@ function viewAdd(){
             <div class="pill${saveReceiptPhotos?'':' active'}" data-value="0">Off</div>
           </div>
           <div class="helptext" style="margin-top:4px;">Kept in Ledger Receipts / year, in your own Drive. Uploaded when you tap Save.</div>
+          <div class="helptext" style="margin:10px 0 4px;">Open receipts with this Google account (so it never asks which one)</div>
+          <input type="email" id="receipt-account" value="${escapeHtml(receiptAccount)}" placeholder="you@gmail.com — filled in automatically after your first upload" autocomplete="email" autocapitalize="none" spellcheck="false">
         </div>
         <div id="ocr-status" class="helptext" style="margin-top:8px;"></div>
       </div>
@@ -2337,7 +2354,7 @@ function viewEditTxn(id){
 
         ${receiptUrlsOf(t).length ? `<div class="items-box" style="padding:10px 12px;">
           <div style="font-size:13.5px;font-weight:600;margin-bottom:6px;">&#128206; Receipt photo${receiptUrlsOf(t).length > 1 ? 's' : ''}</div>
-          ${receiptUrlsOf(t).map((u, i) => `<a href="${escapeHtml(u)}" target="_blank" rel="noopener" style="display:block;padding:6px 0;color:var(--accent);font-size:14px;">Open in Google Drive${receiptUrlsOf(t).length > 1 ? ' (part ' + (i + 1) + ')' : ''}</a>`).join('')}
+          ${receiptUrlsOf(t).map((u, i) => `<a href="${escapeHtml(driveLinkFor(u))}" target="_blank" rel="noopener" style="display:block;padding:6px 0;color:var(--accent);font-size:14px;">Open in Google Drive${receiptUrlsOf(t).length > 1 ? ' (part ' + (i + 1) + ')' : ''}</a>`).join('')}
         </div>` : ''}
 
         <label for="ef-notes">Notes</label>
@@ -3102,6 +3119,10 @@ function attachHandlers(){
         const note = document.getElementById('ocr-lang-note');
         if(note) note.style.display = ocrLang === 'eng' ? 'none' : 'block';
       });
+    });
+    document.getElementById('receipt-account')?.addEventListener('change', function(){
+      receiptAccount = this.value.trim();
+      try{ localStorage.setItem('ledger_google_account', receiptAccount); }catch(e){}
     });
     document.querySelectorAll('#ocr-save-group .pill').forEach(p=>{
       p.addEventListener('click', ()=>{
