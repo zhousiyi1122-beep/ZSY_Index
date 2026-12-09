@@ -148,6 +148,14 @@
   .ocr-filled{box-shadow:0 0 0 2px var(--accent) !important;}
   .ocr-warn{box-shadow:0 0 0 2px var(--pending) !important;}
   .receipt-link{text-decoration:none;color:var(--ink);}
+  .rv-overlay{position:fixed;inset:0;z-index:400;background:rgba(0,0,0,.94);display:flex;flex-direction:column;}
+  .rv-bar{display:flex;align-items:center;gap:8px;padding:10px 12px;padding-top:calc(10px + env(safe-area-inset-top, 0px));color:#fff;font-size:15px;}
+  .rv-btn{background:rgba(255,255,255,.14);color:#fff;border:0;border-radius:8px;padding:8px 14px;font-size:14px;cursor:pointer;}
+  .rv-body{flex:1;overflow:auto;-webkit-overflow-scrolling:touch;padding:0 8px calc(24px + env(safe-area-inset-bottom, 0px));}
+  .rv-body img{display:block;margin:0 auto 12px;max-width:100%;height:auto;background:#fff;border-radius:6px;}
+  .rv-full .rv-body img{max-width:none;margin-left:0;}
+  .rv-msg{color:#ddd;padding:24px 8px;text-align:center;font-size:14px;line-height:1.5;}
+  .rv-msg a{color:#8fd4b8;}
   .recon-row .receipt-link{flex:0 0 auto;}
   .items-box{border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin-bottom:14px;background:var(--surface-2);}
   .items-box summary{cursor:pointer;font-size:13.5px;font-weight:600;}
@@ -969,6 +977,64 @@ async function uploadReceiptImages(blobs, date, vendor){
 function receiptUrlsOf(t){
   return String((t && t.receiptUrl) || '').split(/\s+/).filter(u => /^https:\/\/(drive|docs)\.google\.com\//.test(u));
 }
+// ---- In-app receipt viewer: photos come through your own script, so no Google sign-in is involved ----
+const receiptCache = new Map();
+function receiptIdOf(url){ const m = /\/file\/d\/([A-Za-z0-9_-]+)/.exec(url || ''); return m ? m[1] : null; }
+async function fetchReceiptImage(url){
+  const id = receiptIdOf(url);
+  if(!id) throw new Error('Not a receipt link');
+  if(receiptCache.has(id)) return receiptCache.get(id);
+  const out = await apiPost('getReceipt', { id });
+  if(!out || !out.data) throw new Error(out && out.error ? out.error : 'No image came back');
+  const src = 'data:' + (out.mime || 'image/webp') + ';base64,' + out.data;
+  receiptCache.set(id, src);
+  if(receiptCache.size > 12) receiptCache.delete(receiptCache.keys().next().value);
+  return src;
+}
+function closeReceiptViewer(){
+  const ov = document.getElementById('receipt-viewer');
+  if(ov) ov.remove();
+  document.removeEventListener('keydown', receiptViewerKey);
+}
+function receiptViewerKey(e){ if(e.key === 'Escape') closeReceiptViewer(); }
+// Called from the paperclip links. Returns false to stop the browser following the Drive link;
+// if anything is wrong it returns true so the plain Drive link still works as a fallback.
+function openReceiptViewer(el, ev){
+  const urls = (el.dataset.urls || '').split(/\s+/).filter(u => receiptIdOf(u));
+  if(!urls.length) return true;
+  if(ev){ ev.preventDefault(); ev.stopPropagation(); }
+  const start = parseInt(el.dataset.i || '0', 10) || 0;
+  closeReceiptViewer();
+  const ov = document.createElement('div');
+  ov.id = 'receipt-viewer'; ov.className = 'rv-overlay';
+  ov.innerHTML = `
+    <div class="rv-bar">
+      <strong style="flex:1;">Receipt${urls.length > 1 ? 's (' + urls.length + ' parts)' : ''}</strong>
+      <button type="button" class="rv-btn" id="rv-zoom">Full size</button>
+      <button type="button" class="rv-btn" id="rv-close" aria-label="Close">&#10005;</button>
+    </div>
+    <div class="rv-body" id="rv-body"><div class="rv-msg">Loading&hellip;</div></div>`;
+  document.body.appendChild(ov);
+  document.addEventListener('keydown', receiptViewerKey);
+  document.getElementById('rv-close').addEventListener('click', closeReceiptViewer);
+  ov.addEventListener('click', e => { if(e.target === ov) closeReceiptViewer(); });
+  document.getElementById('rv-zoom').addEventListener('click', function(){
+    const full = ov.classList.toggle('rv-full');
+    this.textContent = full ? 'Fit screen' : 'Full size';
+  });
+  (async ()=>{
+    const body = document.getElementById('rv-body');
+    const parts = await Promise.all(urls.map(u => fetchReceiptImage(u).then(src => ({ src }), err => ({ err: String((err && err.message) || err) }))));
+    if(!document.getElementById('receipt-viewer')) return;      // closed while loading
+    body.innerHTML = parts.map((p, i) => p.src
+      ? `<img id="rv-part-${i}" src="${p.src}" alt="Receipt photo${urls.length > 1 ? ', part ' + (i + 1) : ''}">`
+      : `<div class="rv-msg">Couldn&rsquo;t load${urls.length > 1 ? ' part ' + (i + 1) : ''}: ${escapeHtml(p.err)}.<br><a href="${escapeHtml(urls[i])}" target="_blank" rel="noopener">Open in Google Drive instead</a></div>`).join('')
+      + `<div class="rv-msg" style="padding-top:4px;">${urls.map((u, i) => `<a href="${escapeHtml(driveLinkFor(u))}" target="_blank" rel="noopener">Open${urls.length > 1 ? ' part ' + (i + 1) : ''} in Google Drive</a>`).join(' &middot; ')}</div>`;
+    const target = document.getElementById('rv-part-' + start);
+    if(target && start > 0 && target.scrollIntoView) target.scrollIntoView();
+  })();
+  return false;
+}
 // Adds the account hint so the link opens in YOUR account straight away, with no account chooser.
 function driveLinkFor(u){
   if(!receiptAccount || !/^[^\s@]+@[^\s@]+$/.test(receiptAccount)) return u;
@@ -977,7 +1043,7 @@ function driveLinkFor(u){
 // Small paperclip link(s) for a transaction; tapping one opens the photo without opening the row.
 function receiptLinksHtml(t){
   const urls = receiptUrlsOf(t);
-  return urls.map((u, i) => `<a class="tag receipt-link" href="${escapeHtml(driveLinkFor(u))}" target="_blank" rel="noopener" onclick="event.stopPropagation()" title="Open receipt photo">&#128206;${urls.length > 1 ? (i + 1) : ''}</a>`).join('');
+  return urls.map((u, i) => `<a class="tag receipt-link" href="${escapeHtml(driveLinkFor(u))}" target="_blank" rel="noopener" data-urls="${escapeHtml(urls.join(' '))}" data-i="${i}" onclick="return openReceiptViewer(this, event)" title="View receipt photo">&#128206;${urls.length > 1 ? (i + 1) : ''}</a>`).join('');
 }
 
 // One OCR engine instance is kept for a minute or so after use, so scanning
@@ -2132,8 +2198,6 @@ function viewAdd(){
             <div class="pill${saveReceiptPhotos?'':' active'}" data-value="0">Off</div>
           </div>
           <div class="helptext" style="margin-top:4px;">Kept in Ledger Receipts / year, in your own Drive. Uploaded when you tap Save.</div>
-          <div class="helptext" style="margin:10px 0 4px;">Open receipts with this Google account (so it never asks which one)</div>
-          <input type="email" id="receipt-account" value="${escapeHtml(receiptAccount)}" placeholder="you@gmail.com — filled in automatically after your first upload" autocomplete="email" autocapitalize="none" spellcheck="false">
         </div>
         <div id="ocr-status" class="helptext" style="margin-top:8px;"></div>
       </div>
@@ -2354,7 +2418,7 @@ function viewEditTxn(id){
 
         ${receiptUrlsOf(t).length ? `<div class="items-box" style="padding:10px 12px;">
           <div style="font-size:13.5px;font-weight:600;margin-bottom:6px;">&#128206; Receipt photo${receiptUrlsOf(t).length > 1 ? 's' : ''}</div>
-          ${receiptUrlsOf(t).map((u, i) => `<a href="${escapeHtml(driveLinkFor(u))}" target="_blank" rel="noopener" style="display:block;padding:6px 0;color:var(--accent);font-size:14px;">Open in Google Drive${receiptUrlsOf(t).length > 1 ? ' (part ' + (i + 1) + ')' : ''}</a>`).join('')}
+          ${receiptUrlsOf(t).map((u, i) => `<a href="${escapeHtml(driveLinkFor(u))}" target="_blank" rel="noopener" data-urls="${escapeHtml(receiptUrlsOf(t).join(' '))}" data-i="${i}" onclick="return openReceiptViewer(this, event)" style="display:block;padding:6px 0;color:var(--accent);font-size:14px;">View receipt${receiptUrlsOf(t).length > 1 ? ' (part ' + (i + 1) + ')' : ''}</a>`).join('')}
         </div>` : ''}
 
         <label for="ef-notes">Notes</label>
@@ -3119,10 +3183,6 @@ function attachHandlers(){
         const note = document.getElementById('ocr-lang-note');
         if(note) note.style.display = ocrLang === 'eng' ? 'none' : 'block';
       });
-    });
-    document.getElementById('receipt-account')?.addEventListener('change', function(){
-      receiptAccount = this.value.trim();
-      try{ localStorage.setItem('ledger_google_account', receiptAccount); }catch(e){}
     });
     document.querySelectorAll('#ocr-save-group .pill').forEach(p=>{
       p.addEventListener('click', ()=>{
