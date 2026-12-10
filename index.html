@@ -931,6 +931,36 @@ async function prepareReceiptCanvas(img, worker, setStatus){
   return { canvas: cv, cropped: !!box };
 }
 
+// ---- Vendor aliases: "Tong Li Supermarket Hornsby" is captured as your merchant "通利 Hornsby" ----
+// Stored in your sheet's Settings as vendorAliases = [{ a: printed name, m: merchant name }].
+function getVendorAliases(){
+  let list = state.settings && state.settings.vendorAliases;
+  if(typeof list === 'string'){ try{ list = JSON.parse(list); }catch(e){ list = []; } }
+  return Array.isArray(list) ? list.filter(x => x && x.a && x.m) : [];
+}
+function aliasKey(s){ return normTokens(String(s || '')).join(' '); }
+// The merchant a printed name stands for (only if that merchant still exists), else null.
+function findAliasTarget(name, aliases, merchants){
+  const k = aliasKey(name);
+  if(!k) return null;
+  const hit = (aliases || []).find(x => aliasKey(x.a) === k);
+  if(!hit) return null;
+  const m = (merchants || []).find(mm => String(mm.name).toLowerCase() === String(hit.m).toLowerCase());
+  return m ? m.name : null;
+}
+function withAlias(list, printed, merchantName){
+  const k = aliasKey(printed);
+  if(!k || aliasKey(merchantName) === k) return list;
+  const same = list.find(x => aliasKey(x.a) === k);
+  if(same && String(same.m).toLowerCase() === String(merchantName).toLowerCase()) return list;     // already known: keep the first spelling
+  return [...list.filter(x => aliasKey(x.a) !== k), { a: String(printed).trim(), m: merchantName }];
+}
+async function saveVendorAliases(list){
+  state.settings.vendorAliases = list;                                   // use it straight away
+  try{ applyData(await apiPost('saveSettings', { data: { vendorAliases: list } })); }
+  catch(e){ console.warn('Could not save vendor aliases', e); }
+}
+
 // ---- Receipt photos for Google Drive ----
 // The same cleaned-up, cropped, greyscale image the reader saw, shrunk to about 1000px wide and
 // saved as WebP (~100-200 KB; JPEG on browsers without WebP). It's only for looking at later —
@@ -1316,7 +1346,14 @@ function parseReceiptVendor(text, merchants){
     return { vendor: brandName, fromMerchant: false };
   }
 
-  // 3. Last resort: the best-looking header line. Shop-type words (SUPERMARKET,
+  // 3. Last resort: the best-looking header line.
+  return printedShopName(lines);
+}
+
+// The shop name as printed in the receipt header (used when none of your merchants match, and to
+// offer as an alternative when a Chinese-named merchant of yours was matched). Brackets are
+// dropped: "Tong Li Supermarket (Hornsby)" -> "Tong Li Supermarket Hornsby".
+function printedShopName(lines){
   //    餐廳, ...) score up; "scan our WeChat" promo lines score down; a line
   //    needs a proper word (4+ letters, or 2+ Chinese characters) so logo
   //    noise like "wy p" is rejected — better empty than rubbish.
@@ -1330,6 +1367,8 @@ function parseReceiptVendor(text, merchants){
     // tokens while at least two real words remain.
     while(/^\S{1,2}\s+\S+\s+\S/.test(cleaned) && !/^\(?\d/.test(cleaned) && !/^[A-Z]{2}\s/.test(cleaned.replace(/^(AN|NN|XX|WS|SS)\s/, 'zz '))) cleaned = cleaned.replace(/^\S{1,2}\s+/, '');
     cleaned = cleaned.replace(/\s+\S$/, '');
+    cleaned = cleaned.replace(/\(([^)]*)$/, '$1').replace(/^([^(]*)\)/, '$1').trim();      // an unmatched bracket is a smudge, not part of the name
+    while(/^\S{1,3}\s+\S+\s+\S/.test(cleaned) && /^[A-Za-z]{1,2}$/.test(cleaned.split(' ')[0]) && !/^(the|mr|mrs|ms|dr|st|mt)$/i.test(cleaned.split(' ')[0])) cleaned = cleaned.replace(/^\S+\s+/, '');
     const letters = (cleaned.match(/[A-Za-z]/g) || []).length + cjkCount(cleaned);
     const digits = (cleaned.match(/\d/g) || []).length;
     if(junk.test(line) || /@/.test(line) || digits > letters || /\d+\.\d{2}\s*-?\s*[A-Za-z*#&]{0,3}\s*$/.test(line)) return;
@@ -1340,6 +1379,8 @@ function parseReceiptVendor(text, merchants){
     if(promoWords.test(line)) score -= 4;
     if((cleaned.match(/\b[A-Z]{2,}\b/g) || []).length >= 2) score += 1;      // SHOUTED shop name
     if(/\(.+\)/.test(cleaned)) score += 1;                                    // "(CASTLE MALL)" branch
+    score += Math.min(1.5, Math.max(0, cleaned.split(' ').length - 2) * 0.5);   // a header that names the branch beats a bare logo line
+    if(/\d{3,}/.test(line)) score -= 3;                                         // street addresses and postcodes aren't names
     if(score > -3 && (!bestLine || score > bestLine.score)) bestLine = { cleaned, score };
   });
   if(bestLine){
@@ -1352,7 +1393,7 @@ function parseReceiptVendor(text, merchants){
       const hit = shopDict.find(w => w[0] === bare[0] && Math.abs(w.length - bare.length) <= 2 && editDistance(bare, w) <= 2);
       return hit ? tok.replace(/[A-Za-z]+/, hit.toUpperCase()) : tok;
     }).join(' ');
-    const t = bestLine.cleaned;
+    const t = bestLine.cleaned.replace(/\s*\(([^)]*)\)/g, ' $1').replace(/\s+/g, ' ').trim();
     return { vendor: t === t.toUpperCase() ? smartTitle(t) : t, fromMerchant: false };
   }
   return null;
@@ -1394,8 +1435,12 @@ function amountVariants(v){
 // a candidate the items add up to; else a candidate that is one confusable
 // digit away from a figure the items add up to (a misread like 360.65 ->
 // 380.65 or 340.65); else the most-repeated candidate; else the largest number.
-function analyseReceipt(text, merchants, today){
+function analyseReceipt(text, merchants, today, aliases){
   const vendor = parseReceiptVendor(text, merchants);
+  if(vendor && !vendor.fromMerchant && aliases && aliases.length){
+    const target = findAliasTarget(vendor.vendor, aliases, merchants);
+    if(target){ vendor.vendor = target; vendor.fromMerchant = true; vendor.viaAlias = true; }
+  }
   const date = parseReceiptDate(text, today);
   const cands = receiptAmountCandidates(text);
   let amount = null, items = null, corrected = null;
@@ -1443,7 +1488,7 @@ function analyseReceipt(text, merchants, today){
   //  (a) one item price with a confusable digit (1.75 read as 1.79), or
   //  (b) exactly one item line whose price was unreadable — its price is what's left.
   // Only applied when the answer is unique; the status line says what was done.
-  if(items && amount && amount.fromTotalLine && (amount.votes >= 2 || amount.isTotal) && !items.matches && items.items.length){
+  if(items && amount && amount.fromTotalLine && (amount.votes >= 2 || amount.isTotal) && !items.exact && items.items.length){
     const round2 = n => Math.round(n * 100) / 100;
     const total = amount.amount;
     const hits = [];
@@ -1459,6 +1504,7 @@ function analyseReceipt(text, merchants, today){
       it.p = hits[0].np;
       items.sum = round2(items.items.reduce((s, x) => s + x.p, 0));
       items.matches = Math.abs(items.sum - total) < 0.015;
+      items.exact = Math.abs(items.sum - total) < 0.005;
     } else if(!hits.length && items.unreadable && items.unreadable.length === 1){
       const missing = round2(total - items.sum);
       if(missing > 0.004 && missing < total){
@@ -1467,6 +1513,7 @@ function analyseReceipt(text, merchants, today){
         items.inferred = { n: u.n, p: missing };
         items.sum = round2(items.items.reduce((s, x) => s + x.p, 0));
         items.matches = Math.abs(items.sum - total) < 0.015;
+        items.exact = Math.abs(items.sum - total) < 0.005;
       }
     }
   }
@@ -1711,8 +1758,9 @@ function parseReceiptItems(text, total){
     }
     }
   }
-  const matches = total != null && Math.abs(sum - total) < 0.015;
-  return { items, sum, matches, flipped, droppedTotalLine, unreadable };
+  const matches = total != null && Math.abs(sum - total) < 0.015;       // lenient: used to choose between candidate totals
+  const exact = total != null && Math.abs(sum - total) < 0.005;         // to the cent: what the screen reports as "matches"
+  return { items, sum, matches, exact, flipped, droppedTotalLine, unreadable };
 }
 
 // Editable items list. `prefix` namespaces the element ids ('ai' = Add form,
@@ -1749,9 +1797,13 @@ function mountItemsEditor(prefix, ref, amountInputId){
       return;
     }
     const diff = Math.round((sum - amount) * 100) / 100;
-    if(Math.abs(diff) < 0.015){
+    if(Math.abs(diff) < 0.005){
       summary.innerHTML = `&#129534; Items (${items.length}) \u00b7 ${fmtMoney(sum)} <span class="ok">\u2713 matches</span>`;
       footer.textContent = 'Items add up to the transaction amount.';
+    } else if(Math.abs(diff) <= 0.02){
+      // A cent or two out: usually one misread digit, sometimes the shop rounding the total. Never call it a match.
+      summary.innerHTML = `&#129534; Items (${items.length}) \u00b7 ${fmtMoney(sum)} <span style="color:var(--pending);font-weight:600;">\u2248 off by ${fmtMoney(Math.abs(diff))}</span>`;
+      footer.textContent = `Items total ${fmtMoney(sum)} \u2014 ${fmtMoney(Math.abs(diff))} ${diff < 0 ? 'less' : 'more'} than the amount. One price may be misread, or the receipt rounds the total.`;
     } else {
       summary.innerHTML = `&#129534; Items (${items.length}) \u00b7 ${fmtMoney(sum)} <span class="bad">\u2260 ${fmtMoney(amount)}</span>`;
       footer.textContent = `Items total ${fmtMoney(sum)} \u2014 ${fmtMoney(Math.abs(diff))} ${diff < 0 ? 'less' : 'more'} than the amount. A line may be missing or misread.`;
@@ -2888,6 +2940,9 @@ function settingsSectionMerchants(){
             <select id="em-category-${m.id}">${(s.categories||[]).map(c=>`<option value="${escapeHtml(c)}"${c===m.category?' selected':''}>${escapeHtml(c)}</option>`).join('')}</select>
             <label for="em-method-${m.id}">Default payment method</label>
             <select id="em-method-${m.id}">${allPaymentMethodOptions().map(p=>`<option value="${escapeHtml(p)}"${p===m.paymentMethod?' selected':''}>${escapeHtml(p)}</option>`).join('')}</select>
+            <label for="em-alias-${m.id}">Also printed on receipts as</label>
+            <textarea id="em-alias-${m.id}" rows="2" placeholder="One per line, e.g. Tong Li Supermarket Hornsby">${escapeHtml(getVendorAliases().filter(x => String(x.m).toLowerCase() === m.name.toLowerCase()).map(x => x.a).join('\n'))}</textarea>
+            <div class="helptext">Scanned receipts with any of these names are captured as <b>${escapeHtml(m.name)}</b>.</div>
             <div class="row-flex" style="margin-top:14px;">
               <button class="btn" style="margin-top:0;" data-save-merchant="${m.id}">Save</button>
               <button class="btn secondary" style="margin-top:0;" data-cancel-merchant>Cancel</button>
@@ -2897,6 +2952,7 @@ function settingsSectionMerchants(){
             <div>
               <div class="n">${escapeHtml(m.name)}</div>
               <div class="m">${escapeHtml(m.category)} \u00b7 ${escapeHtml(m.paymentMethod)}</div>
+              ${getVendorAliases().some(x => String(x.m).toLowerCase() === m.name.toLowerCase()) ? `<div class="m">also: ${escapeHtml(getVendorAliases().filter(x => String(x.m).toLowerCase() === m.name.toLowerCase()).map(x => x.a).join(', '))}</div>` : ''}
             </div>
             <div class="row-actions">
               <button class="x-btn" data-edit-merchant="${m.id}" style="color:var(--ink-dim);">&#9998;</button>
@@ -3239,7 +3295,9 @@ function attachHandlers(){
           append = true;
         }
         const sectionNo = scanSession.count;
-        const analysis = analyseReceipt(scanSession.text, state.merchants, todayStr());
+        const analysis = analyseReceipt(scanSession.text, state.merchants, todayStr(), getVendorAliases());
+        scanSession.proposedVendor = analysis.vendor ? analysis.vendor.vendor : '';
+        scanSession.proposedIsMerchant = !!(analysis.vendor && analysis.vendor.fromMerchant);
         const parsed = analysis, itemResult = analysis.items;
 
         const fill = (id, value) => {
@@ -3258,7 +3316,7 @@ function attachHandlers(){
           aiDetails.style.display = '';
           // Open it up when something needs checking — but only once a real TOTAL
           // line has been read, otherwise a half-scanned receipt always looks wrong.
-          aiDetails.open = (parsed.amount && parsed.amount.fromTotalLine) ? !itemResult.matches : false;
+          aiDetails.open = (parsed.amount && parsed.amount.fromTotalLine) ? !itemResult.exact : false;
         } else if(aiDetails){
           aiDetails.style.display = 'none';
         }
@@ -3275,7 +3333,7 @@ function attachHandlers(){
         };
         warn('f-vendor', !parsed.vendor);
         warn('f-date', !parsed.date);
-        warn('f-amount', !parsed.amount || !parsed.amount.fromTotalLine || (itemResult.items.length > 0 && !itemResult.matches));
+        warn('f-amount', !parsed.amount || !parsed.amount.fromTotalLine || (itemResult.items.length > 0 && !itemResult.exact));
         // Same as picking the vendor by hand: use its usual payment method and category.
         let usedDefaults = null;
         if(parsed.vendor){
@@ -3304,7 +3362,11 @@ function attachHandlers(){
           if(itemResult.priceFix) msg += ' Corrected a likely misread price: \u201c' + itemResult.priceFix.n + '\u201d $' + Math.abs(itemResult.priceFix.from).toFixed(2) + ' \u2192 $' + Math.abs(itemResult.priceFix.to).toFixed(2) + ' so the items add up \u2014 please check it.';
           if(itemResult.inferred) msg += ' The price of \u201c' + itemResult.inferred.n + '\u201d was unreadable, so I worked it out from the total ($' + itemResult.inferred.p.toFixed(2) + ') \u2014 please check it.';
           if(itemResult.items.length){
-            msg += itemResult.matches
+            const gap = parsed.amount ? Math.round((itemResult.sum - parsed.amount.amount) * 100) / 100 : 0;
+            if(parsed.amount && parsed.amount.fromTotalLine && itemResult.matches && !itemResult.exact){
+              msg += ' Found ' + itemResult.items.length + ' items, but they come to $' + Math.abs(gap).toFixed(2) + (gap > 0 ? ' more' : ' less') + ' than the total \u2014 one price may be misread (or the receipt rounds). Check the list below.';
+            } else
+            msg += itemResult.exact
               ? ' Found ' + itemResult.items.length + ' items that add up to the total.' + (itemResult.droppedTotalLine ? ' (Ignored a line that looked like the total itself.)' : '') + (itemResult.flipped && itemResult.flipped.length ? ' (Treated ' + itemResult.flipped.length + ' line' + (itemResult.flipped.length===1?'':'s') + ' as a discount so they match \u2014 the minus sign wasn\u2019t readable.)' : '')
               : (parsed.amount && parsed.amount.fromTotalLine
                   ? ' Found ' + itemResult.items.length + ' items, but they don\u2019t add up to the total \u2014 check the list below.'
@@ -3504,6 +3566,15 @@ function attachHandlers(){
           receiptUrl = up.url; receiptFailed = up.failed;
           btn.textContent = 'Saving…';
         }
+        // You changed a scanned vendor name to one of your merchants: remember that, so next time the
+        // printed name goes straight to that merchant.
+        let learned = null;
+        const proposed = scanSession.proposedVendor;
+        if(proposed && !scanSession.proposedIsMerchant && proposed.toLowerCase() !== vendor.toLowerCase()){
+          const target = state.merchants.find(m => m.name.toLowerCase() === vendor.toLowerCase());
+          if(target && !state.merchants.some(m => m.name.toLowerCase() === proposed.toLowerCase()) && aliasKey(proposed) !== aliasKey(target.name)) learned = { from: proposed, to: target.name };
+        }
+        const aliasNote = learned ? ' \u00b7 Remembered \u201c' + learned.from + '\u201d = \u201c' + learned.to + '\u201d' : '';
         if(method === 'Afterpay'){
           const cardSelect = document.getElementById('f-afterpay-card');
           const cardName = cardSelect ? cardSelect.value : null;
@@ -3540,14 +3611,15 @@ function attachHandlers(){
           const data = await apiPost('addTransactions', { data: [upfront, ...installments] });
           mergeAddTransactions([upfront, ...installments], data.ids);
           await upsertMerchantFromEntry(vendor, category, 'Afterpay');
-          showToast(receiptFailed ? 'Logged \u2014 but the receipt photo could not be saved to Drive' : 'Logged in full \u2014 4 installments will charge your card over 6 weeks', receiptFailed);
+          showToast((receiptFailed ? 'Logged \u2014 but the receipt photo could not be saved to Drive' : 'Logged in full \u2014 4 installments will charge your card over 6 weeks') + aliasNote, receiptFailed);
         } else {
           const newTxn = { date, vendor, amount, paymentMethod: method, category, notes, reconciled:false, items: cleanItems(addItemsRef.list), receiptUrl };
           const data = await apiPost('addTransaction', { data: newTxn });
           mergeAddTransaction(newTxn, data.id);
           await upsertMerchantFromEntry(vendor, category, method);
-          showToast(receiptFailed ? 'Saved \u2014 but the receipt photo could not be saved to Drive' : 'Transaction saved', receiptFailed);
+          showToast((receiptFailed ? 'Saved \u2014 but the receipt photo could not be saved to Drive' : 'Transaction saved') + aliasNote, receiptFailed);
         }
+        if(learned) saveVendorAliases(withAlias(getVendorAliases(), learned.from, learned.to));      // fire and forget
         setView('log');
       }catch(err){
         setSync('bad');
@@ -4016,6 +4088,9 @@ function attachHandlers(){
         // the rename itself correctly consolidates past transactions onto
         // one name — so merge them into one record instead.
         const duplicate = state.merchants.find(m2 => String(m2.id)!==String(id) && m2.name.toLowerCase()===name.toLowerCase());
+        const oldName = (state.merchants.find(m2 => String(m2.id)===String(id)) || {}).name || '';
+        const aliasBox = document.getElementById(`em-alias-${id}`);
+        const typedAliases = aliasBox ? aliasBox.value.split('\n').map(x => x.trim()).filter(Boolean) : null;
         if(duplicate && !confirmDelete(`"${name}" already exists as a separate merchant. Merge these two into one? Past transactions under either name will end up under "${name}", and the duplicate record will be removed.`)) return;
         btn.disabled = true; btn.textContent = 'Saving…';
         try{
@@ -4028,6 +4103,18 @@ function attachHandlers(){
           } else {
             showToast('Merchant updated');
           }
+          // Aliases: the list you typed replaces the old one; and an old name that was renamed or merged
+          // away now means the new name, so a later scan of it doesn't create it again.
+          let list = getVendorAliases();
+          const before = JSON.stringify(list);
+          if(typedAliases){
+            list = list.filter(x => String(x.m).toLowerCase() !== oldName.toLowerCase());
+            typedAliases.forEach(t => { list = withAlias(list, t, name); });
+          } else {
+            list = list.map(x => String(x.m).toLowerCase() === oldName.toLowerCase() ? { ...x, m: name } : x);
+          }
+          if(oldName && oldName.toLowerCase() !== name.toLowerCase()) list = withAlias(list, oldName, name);
+          if(JSON.stringify(list) !== before) await saveVendorAliases(list);
           editingMerchantId = null;
           render();
         }catch(err){ setSync('bad'); showToast('Could not save', true); btn.disabled = false; btn.textContent = 'Save'; }
