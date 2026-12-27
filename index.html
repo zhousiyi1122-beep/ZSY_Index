@@ -148,6 +148,9 @@
   .ocr-filled{box-shadow:0 0 0 2px var(--accent) !important;}
   .ocr-warn{box-shadow:0 0 0 2px var(--pending) !important;}
   .receipt-link{text-decoration:none;color:var(--ink);}
+  .split-row{display:flex;gap:8px;align-items:center;margin-bottom:8px;}
+  .split-row select{flex:1;min-width:0;margin:0;}
+  .split-row input{width:112px;margin:0;text-align:right;}
   .rv-overlay{position:fixed;inset:0;z-index:400;background:rgba(0,0,0,.94);display:flex;flex-direction:column;}
   .rv-bar{display:flex;align-items:center;gap:8px;padding:10px 12px;padding-top:calc(10px + env(safe-area-inset-top, 0px));color:#fff;font-size:15px;}
   .rv-btn{background:rgba(255,255,255,.14);color:#fff;border:0;border-radius:8px;padding:8px 14px;font-size:14px;cursor:pointer;}
@@ -554,6 +557,26 @@ function afterpayInstallments(total, startDate){
     return { date: dateStr, amount: c/100 };
   });
 }
+
+// ---- Split payments: one purchase paid with several methods is stored as one linked row per method ----
+// Each row is a real charge on its own card / account / gift card, so balances, statement reconciliation and
+// per-method filters keep working unchanged. A hidden [spl:ID] token in the notes ties the parts together.
+function splitGroupKey(t){
+  const m = /\[spl:([a-z0-9]+)\]/.exec((t && t.notes) || '');
+  return m ? 'spl:' + m[1] : null;
+}
+function findSplitGroup(t){
+  const key = splitGroupKey(t);
+  if(!key) return [];
+  const part = x => { const m = /Split payment (\d+) of/.exec(x.notes || ''); return m ? parseInt(m[1], 10) : 99; };
+  return state.transactions.filter(x => splitGroupKey(x) === key).sort((a, b) => part(a) - part(b) || a.date.localeCompare(b.date));
+}
+function splitTag(t){
+  const m = /Split payment (\d+) of (\d+) \(total (.+?)\)/.exec((t && t.notes) || '');
+  if(m) return `<span class="tag" style="color:var(--accent);">Split ${m[1]}/${m[2]} \u00b7 ${escapeHtml(m[3])}</span>`;
+  return splitGroupKey(t) ? `<span class="tag" style="color:var(--accent);">Split</span>` : '';
+}
+function stripSplitToken(notes){ return String(notes || '').replace(/\s*\[spl:[a-z0-9]+\]/, ''); }
 
 function afterpayTag(t){
   const installmentMatch = /Afterpay installment (\d+) of (\d+)/.exec(t.notes||'');
@@ -1774,7 +1797,7 @@ function itemsEditorHtml(prefix, hidden){
       <div id="${prefix}-footer" class="helptext" style="margin-top:8px;"></div>
     </details>`;
 }
-function mountItemsEditor(prefix, ref, amountInputId){
+function mountItemsEditor(prefix, ref, amountInputId, totalFn){
   const details = document.getElementById(prefix + '-details');
   if(!details) return;
   const listEl = document.getElementById(prefix + '-list');
@@ -1783,7 +1806,7 @@ function mountItemsEditor(prefix, ref, amountInputId){
   const updateSummary = ()=>{
     const items = cleanItems(ref.list);
     const sum = Math.round(items.reduce((s,i)=>s+i.p,0) * 100) / 100;
-    const amount = amountEl ? Math.abs(parseFloat(amountEl.value)) : NaN;
+    const amount = totalFn ? totalFn() : (amountEl ? Math.abs(parseFloat(amountEl.value)) : NaN);
     const summary = document.getElementById(prefix + '-summary');
     const footer = document.getElementById(prefix + '-footer');
     if(!items.length){
@@ -2282,6 +2305,16 @@ function viewAdd(){
             ${methods.map((m,i)=>`<div class="pill${i===0?' active':''}" data-value="${escapeHtml(m)}">${escapeHtml(m)}</div>`).join('')}
           </div>
 
+          <div id="split-toggle-row" style="margin-top:10px;display:${methods.filter(m=>m!=='Afterpay').length >= 2 ? '' : 'none'};">
+            <button type="button" class="btn secondary" id="split-toggle-btn" style="margin-top:0;">&#10133; Split across payment methods</button>
+          </div>
+          <div id="split-section" style="display:none;margin-top:10px;">
+            <div class="helptext">Say how much each method paid. The parts must add up to the Amount. Each part is logged on its own card or account.</div>
+            <div id="split-rows" style="margin-top:8px;"></div>
+            <button type="button" class="btn secondary" id="split-add-btn" style="margin-top:4px;">+ Add another method</button>
+            <div class="helptext" id="split-status" style="margin-top:8px;font-weight:600;"></div>
+          </div>
+
           <div id="afterpay-section" style="display:${defaultMethod==='Afterpay'?'block':'none'};">
             ${cards.length ? `
               <label for="f-afterpay-card">Charge installments to</label>
@@ -2380,7 +2413,7 @@ function viewLog(){
       <div class="txn-item" data-id="${t.id}">
         <div class="txn-left">
           <div class="vendor">${escapeHtml(t.vendor)}</div>
-          <div class="meta"><span class="tag">${escapeHtml(t.paymentMethod)}</span><span class="tag">${escapeHtml(t.category)}</span>${afterpayTag(t)}${scheduledTag(t.notes)}${giftCardTag(t)}${incomeTag(t)}${t.items && t.items.length ? `<span class="tag">&#129534; ${t.items.length} item${t.items.length===1?'':'s'}</span>` : ''}${receiptLinksHtml(t)}</div>
+          <div class="meta"><span class="tag">${escapeHtml(t.paymentMethod)}</span><span class="tag">${escapeHtml(t.category)}</span>${afterpayTag(t)}${splitTag(t)}${scheduledTag(t.notes)}${giftCardTag(t)}${incomeTag(t)}${t.items && t.items.length ? `<span class="tag">&#129534; ${t.items.length} item${t.items.length===1?'':'s'}</span>` : ''}${receiptLinksHtml(t)}</div>
         </div>
         <div class="txn-right">
           <div class="amt">${txnAmountHtml(t)}</div>
@@ -2413,6 +2446,19 @@ function viewEditTxn(id){
   const splitTarget = groupInstallments.length === 4 ? afterpaySplit(Math.round(groupInstallments.reduce((s,x)=>s+x.amount,0)*100)) : null;
   const splitDiffers = !!splitTarget && splitTarget.some((cents,i)=> cents !== Math.round(groupInstallments[i].amount*100));
   const splitBlocked = splitDiffers && groupInstallments.some(x=>x.reconciled);
+  const splitGroup = findSplitGroup(t);
+  const splitGroupTotal = Math.round(splitGroup.reduce((s, x) => s + x.amount, 0) * 100) / 100;
+  const splitGroupBlock = splitGroup.length > 1 ? `
+    <div class="card">
+      <div class="card-title">Split payment</div>
+      <div class="helptext" style="margin-bottom:8px;">One purchase paid with ${splitGroup.length} methods \u2014 ${fmtMoney(splitGroupTotal)} in all. Each part is its own transaction on its own card or account; editing one doesn't change the others.</div>
+      ${splitGroup.map(x => `
+        <div class="list-row"${x.id === t.id ? '' : ` data-open-part="${escapeHtml(String(x.id))}" style="cursor:pointer;"`}>
+          <div><div class="n">${escapeHtml(x.paymentMethod)}${x.id === t.id ? ' (this one)' : ''}</div><div class="m">${x.reconciled ? 'Reconciled' : 'Not reconciled'}${x.id === t.id ? '' : ' \u00b7 tap to open'}</div></div>
+          <div class="mono">${fmtMoney(x.amount)}</div>
+        </div>`).join('')}
+      <button type="button" class="btn danger" id="delete-split-group-btn" style="margin-top:14px;">Delete entire split (${splitGroup.length} transactions)</button>
+    </div>` : '';
   const afterpayGroupBlock = groupTxns.length ? `
     <div class="card">
       <div class="card-title">Part of an Afterpay purchase</div>
@@ -2474,7 +2520,7 @@ function viewEditTxn(id){
         </div>` : ''}
 
         <label for="ef-notes">Notes</label>
-        <textarea id="ef-notes" rows="2">${escapeHtml(t.notes||'')}</textarea>
+        <textarea id="ef-notes" rows="2">${escapeHtml(stripSplitToken(t.notes||''))}</textarea>
 
         <div class="row-flex" style="margin-top:18px;">
           <button type="submit" class="btn" style="margin-top:0;" id="save-edit-btn">Save changes</button>
@@ -2484,6 +2530,7 @@ function viewEditTxn(id){
       </form>
     </div>
     ${afterpayGroupBlock}
+    ${splitGroupBlock}
   `;
 }
 
@@ -3443,6 +3490,71 @@ function attachHandlers(){
         }
       });
     });
+    // ---- Split payment ----
+    const splitSection = document.getElementById('split-section');
+    const splitToggle = document.getElementById('split-toggle-btn');
+    const splitRowsEl = document.getElementById('split-rows');
+    if(splitSection && splitToggle && splitRowsEl){
+      const r2 = n => Math.round(n * 100) / 100;
+      const splitOn = () => splitSection.style.display === 'block';
+      const splitMethods = () => allPaymentMethodOptions().filter(m => m !== 'Afterpay');
+      const rowEls = () => Array.from(splitRowsEl.querySelectorAll('.split-row'));
+      const totalNow = () => { const v = parseFloat(document.getElementById('f-amount').value); return isNaN(v) ? 0 : Math.abs(v); };
+      const splitUpdate = () => {
+        const rows = rowEls(), total = r2(totalNow());
+        const allocated = r2(rows.reduce((s, r) => s + (parseFloat(r.querySelector('.split-amount').value) || 0), 0));
+        const left = r2(total - allocated);
+        const status = document.getElementById('split-status');
+        if(!total){ status.textContent = 'Enter the total Amount above first.'; status.style.color = 'var(--ink-dim)'; }
+        else if(Math.abs(left) < 0.005){ status.textContent = '\u2713 Adds up to ' + fmtMoney(total); status.style.color = 'var(--accent)'; }
+        else if(left > 0){ status.textContent = fmtMoney(left) + ' still to allocate (of ' + fmtMoney(total) + ')'; status.style.color = 'var(--pending)'; }
+        else { status.textContent = fmtMoney(-left) + ' over the total of ' + fmtMoney(total); status.style.color = 'var(--pending)'; }
+        rows.forEach(r => { r.querySelector('.split-remove').style.visibility = rows.length > 2 ? 'visible' : 'hidden'; });
+      };
+      // With exactly two rows, the second fills itself with whatever the first leaves (until you type in it).
+      const autoFillLast = () => {
+        const rows = rowEls(); if(rows.length !== 2) return;
+        const bAmt = rows[1].querySelector('.split-amount'); if(bAmt.dataset.manual === '1') return;
+        const aVal = parseFloat(rows[0].querySelector('.split-amount').value), total = totalNow();
+        if(total && !isNaN(aVal)) bAmt.value = Math.max(0, r2(total - aVal)).toFixed(2);
+      };
+      const addSplitRow = (method) => {
+        const div = document.createElement('div'); div.className = 'split-row';
+        div.innerHTML = `<select class="split-method">${splitMethods().map(m => `<option value="${escapeHtml(m)}"${m === method ? ' selected' : ''}>${escapeHtml(m)}</option>`).join('')}</select><input type="number" class="split-amount" step="0.01" min="0" inputmode="decimal" placeholder="0.00"><button type="button" class="x-btn split-remove" aria-label="Remove this method">&times;</button>`;
+        splitRowsEl.appendChild(div);
+        div.querySelector('.split-amount').addEventListener('input', e => { e.target.dataset.manual = '1'; if(rowEls()[0] === div) delete rowEls()[1]?.querySelector('.split-amount')?.dataset.manual; autoFillLast(); splitUpdate(); });
+        div.querySelector('.split-method').addEventListener('change', splitUpdate);
+        div.querySelector('.split-remove').addEventListener('click', () => { div.remove(); autoFillLast(); splitUpdate(); });
+      };
+      const nextUnusedMethod = () => { const used = rowEls().map(r => r.querySelector('.split-method').value); return splitMethods().find(m => !used.includes(m)) || splitMethods()[0]; };
+      const setSplit = on => {
+        splitSection.style.display = on ? 'block' : 'none';
+        document.getElementById('f-method-group').style.display = on ? 'none' : '';
+        const activeMethod = document.querySelector('#f-method-group .pill.active')?.dataset.value;
+        const ap = document.getElementById('afterpay-section'); if(ap) ap.style.display = (!on && activeMethod === 'Afterpay') ? 'block' : 'none';
+        splitToggle.innerHTML = on ? '&#10005; Cancel split \u2014 pay with one method' : '&#10133; Split across payment methods';
+        if(on && !rowEls().length){
+          addSplitRow(splitMethods().includes(activeMethod) ? activeMethod : splitMethods()[0]);
+          addSplitRow(nextUnusedMethod());
+        }
+        if(on) splitUpdate();
+      };
+      splitToggle.addEventListener('click', () => setSplit(!splitOn()));
+      document.getElementById('split-add-btn').addEventListener('click', () => {
+        addSplitRow(nextUnusedMethod());
+        const rows = rowEls(), last = rows[rows.length - 1].querySelector('.split-amount');
+        const left = r2(totalNow() - rows.slice(0, -1).reduce((s, r) => s + (parseFloat(r.querySelector('.split-amount').value) || 0), 0));
+        if(left > 0) last.value = left.toFixed(2);
+        last.dataset.manual = '1'; splitUpdate();
+      });
+      document.getElementById('f-amount').addEventListener('input', () => { if(splitOn()){ autoFillLast(); splitUpdate(); } });
+      // Splitting only makes sense for an expense.
+      document.querySelectorAll('#f-type-group .pill').forEach(tp => tp.addEventListener('click', () => {
+        const isExpense = tp.dataset.value === 'expense';
+        document.getElementById('split-toggle-row').style.display = (isExpense && splitMethods().length >= 2) ? '' : 'none';
+        if(!isExpense && splitOn()) setSplit(false);
+      }));
+    }
     document.querySelectorAll('#f-method-group .pill').forEach(p=>{
       p.addEventListener('click', ()=>{
         document.querySelectorAll('#f-method-group .pill').forEach(x=>x.classList.remove('active'));
@@ -3554,6 +3666,20 @@ function attachHandlers(){
         return;
       }
       const catErrClear = document.getElementById('f-category-error'); if(catErrClear) catErrClear.textContent = '';
+      // Split payment: check the parts before anything is saved.
+      let splitParts = null;
+      if(selectedType === 'expense' && document.getElementById('split-section')?.style.display === 'block'){
+        const rows = Array.from(document.querySelectorAll('#split-rows .split-row')).map(r => ({
+          method: r.querySelector('.split-method').value,
+          amount: Math.round((parseFloat(r.querySelector('.split-amount').value) || 0) * 100) / 100
+        }));
+        const sum = Math.round(rows.reduce((s, r) => s + r.amount, 0) * 100) / 100;
+        const total = Math.round(Math.abs(rawAmount) * 100) / 100;
+        if(rows.length < 2 || rows.some(r => r.amount <= 0)){ showToast('Enter an amount for every payment method in the split', true); return; }
+        if(new Set(rows.map(r => r.method)).size !== rows.length){ showToast('Each payment method can only be used once in a split', true); return; }
+        if(Math.abs(sum - total) >= 0.005){ showToast('The split adds up to ' + fmtMoney(sum) + ' but the amount is ' + fmtMoney(total), true); return; }
+        splitParts = rows;
+      }
       const btn = document.getElementById('add-submit-btn');
       btn.disabled = true; btn.textContent = 'Saving…';
       try{
@@ -3575,7 +3701,24 @@ function attachHandlers(){
           if(target && !state.merchants.some(m => m.name.toLowerCase() === proposed.toLowerCase()) && aliasKey(proposed) !== aliasKey(target.name)) learned = { from: proposed, to: target.name };
         }
         const aliasNote = learned ? ' \u00b7 Remembered \u201c' + learned.from + '\u201d = \u201c' + learned.to + '\u201d' : '';
-        if(method === 'Afterpay'){
+        if(splitParts){
+          // One real transaction per payment method, linked by a hidden token. The receipt link goes on
+          // every part; the line items (which describe the whole receipt) on the first only.
+          const groupId = uid();
+          const total = Math.round(Math.abs(amount) * 100) / 100;
+          const txns = splitParts.map((p, i) => ({
+            date, vendor, amount: p.amount, paymentMethod: p.method, category,
+            notes: (notes ? notes + ' \u00b7 ' : '') + `Split payment ${i + 1} of ${splitParts.length} (total ${fmtMoney(total)}) [spl:${groupId}]`,
+            reconciled: false,
+            items: i === 0 ? cleanItems(addItemsRef.list) : [],
+            receiptUrl
+          }));
+          const data = await apiPost('addTransactions', { data: txns });
+          mergeAddTransactions(txns, data.ids);
+          const biggest = splitParts.reduce((a, b) => b.amount > a.amount ? b : a);
+          await upsertMerchantFromEntry(vendor, category, biggest.method);
+          showToast((receiptFailed ? 'Saved \u2014 but the receipt photo could not be saved to Drive' : 'Split payment saved \u2014 ' + splitParts.length + ' parts') + aliasNote, receiptFailed);
+        } else if(method === 'Afterpay'){
           const cardSelect = document.getElementById('f-afterpay-card');
           const cardName = cardSelect ? cardSelect.value : null;
           if(!cardName){
@@ -4405,7 +4548,7 @@ function attachHandlers(){
 
 function attachEditHandlers(id){
   try{
-  mountItemsEditor('ei', editItemsRef, 'ef-amount');
+  mountItemsEditor('ei', editItemsRef, 'ef-amount', (()=>{ const g = findSplitGroup(state.transactions.find(x => String(x.id) === String(id)) || {}); return g.length > 1 ? (() => Math.round(g.reduce((s, x) => s + x.amount, 0) * 100) / 100) : null; })());
   document.getElementById('cancel-edit-btn')?.addEventListener('click', ()=>{
     setView(editReturnView);
   });
@@ -4453,7 +4596,7 @@ function attachEditHandlers(id){
       amount: isIncome ? -Math.abs(rawAmount) : Math.abs(rawAmount),
       paymentMethod: document.querySelector('#ef-method-group .pill.active')?.dataset.value || t.paymentMethod,
       category: document.querySelector('#ef-category-group .pill.active')?.dataset.value || t.category,
-      notes: document.getElementById('ef-notes').value.trim(),
+      notes: (()=>{ const n = document.getElementById('ef-notes').value.trim(); const tok = /\[spl:[a-z0-9]+\]/.exec(t.notes || ''); return tok ? (n ? n + ' ' : '') + tok[0] : n; })(),     // the split token stays hidden but kept
       reconciled: t.reconciled,
       // Keep whatever items the transaction had unless the items editor is
       // on screen (it isn't for transfers/system entries).
@@ -4482,6 +4625,31 @@ function attachEditHandlers(id){
       showToast('Transaction deleted');
       setView(editReturnView);
     }catch(err){ setSync('bad'); showToast('Could not delete', true); delBtn.disabled = false; delBtn.textContent = origText; }
+  });
+  document.querySelectorAll('[data-open-part]').forEach(el => el.addEventListener('click', ()=>{
+    const pid = el.dataset.openPart;
+    document.getElementById('view').innerHTML = viewEditTxn(pid);
+    attachEditHandlers(pid);
+  }));
+  document.getElementById('delete-split-group-btn')?.addEventListener('click', async ()=>{
+    const t = state.transactions.find(x=>String(x.id)===String(id));
+    if(!t) return;
+    const group = findSplitGroup(t);
+    if(!confirmDelete(`Delete this entire split payment? All ${group.length} parts will be removed, including any already reconciled.`)) return;
+    const btn = document.getElementById('delete-split-group-btn');
+    btn.disabled = true; btn.textContent = 'Deleting\u2026';
+    try{
+      for(const gt of group){
+        await apiPost('deleteTransaction', { id: gt.id });
+        mergeDeleteTransaction(gt.id);
+      }
+      showToast('Split payment deleted');
+      setView(editReturnView);
+    }catch(err){
+      setSync('bad');
+      showToast('Could not delete every part \u2014 some may remain', true);
+      btn.disabled = false; btn.textContent = `Delete entire split (${group.length} transactions)`;
+    }
   });
   document.getElementById('delete-afterpay-group-btn')?.addEventListener('click', async ()=>{
     const t = state.transactions.find(x=>String(x.id)===String(id));
